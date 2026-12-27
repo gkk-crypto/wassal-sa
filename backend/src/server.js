@@ -151,6 +151,51 @@ app.get('/api/payments/confirm', requireDatabase, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+
+app.post('/api/payments/moyasar-webhook', requireDatabase, async (req, res, next) => {
+  try {
+    const expected = process.env.MOYASAR_WEBHOOK_SECRET || '';
+    const supplied = typeof req.body?.secret_token === 'string' ? req.body.secret_token : '';
+    const expectedDigest = crypto.createHash('sha256').update(expected || 'missing').digest();
+    const suppliedDigest = crypto.createHash('sha256').update(supplied).digest();
+    if (!expected || !crypto.timingSafeEqual(expectedDigest, suppliedDigest)) {
+      return res.status(401).json({ error: 'invalid_webhook_secret' });
+    }
+    const event = req.body;
+    if (event.type === 'webhook_verification') {
+      console.log('Moyasar webhook verification event received; verify the code in the merchant dashboard.');
+      return res.status(200).json({ received: true, verification_required: true });
+    }
+    const payment = event.data || {};
+    const orderId = payment.metadata?.order_id;
+    if (!['payment_paid', 'payment_refunded', 'payment_failed', 'payment_voided'].includes(event.type) || !orderId) {
+      return res.status(200).json({ received: true, ignored: true });
+    }
+    const match = await pool.query(
+      'SELECT id, order_id, amount_halalas FROM payments WHERE order_id=$1 AND amount_halalas=$2 ORDER BY created_at DESC LIMIT 1',
+      [orderId, payment.amount]
+    );
+    if (!match.rowCount || payment.currency !== 'SAR') return res.status(200).json({ received: true, unmatched: true });
+    const row = match.rows[0];
+    if (event.type === 'payment_paid' && payment.status === 'paid') {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("UPDATE payments SET status='paid', gateway_payment_id=$1, updated_at=NOW() WHERE id=$2", [payment.id, row.id]);
+        await client.query("UPDATE orders SET payment_status='paid', status='paid_awaiting_assignment', updated_at=NOW() WHERE id=$1", [row.order_id]);
+        await client.query('COMMIT');
+      } catch (error) { await client.query('ROLLBACK'); throw error; }
+      finally { client.release(); }
+    } else if (event.type === 'payment_refunded') {
+      await pool.query("UPDATE payments SET status='refunded', gateway_payment_id=$1, updated_at=NOW() WHERE id=$2", [payment.id, row.id]);
+      await pool.query("UPDATE orders SET payment_status='refunded', status='refund_review', updated_at=NOW() WHERE id=$1", [row.order_id]);
+    } else if (event.type === 'payment_failed' || event.type === 'payment_voided') {
+      await pool.query("UPDATE payments SET status=$1, gateway_payment_id=$2, updated_at=NOW() WHERE id=$3 AND status<>'paid'", [event.type === 'payment_failed' ? 'failed' : 'voided', payment.id, row.id]);
+    }
+    res.status(200).json({ received: true });
+  } catch (error) { next(error); }
+});
+
 app.use((error, req, res, next) => {
   console.error('API error:', error.message);
   res.status(500).json({ error: 'internal_error', message: 'حدث خطأ غير متوقع.' });
