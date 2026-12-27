@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b302b"><title>إدارة وصّال</title><link rel="stylesheet" href="styles.css">
+<style>
+.admin{max-width:1050px;margin:45px auto;padding:0 18px}.panel{background:#fff;border:1px solid var(--line);border-radius:18px;padding:24px;margin:18px 0}.login{max-width:430px;margin:10vh auto}.admin input{padding:12px;border:1px solid var(--line);border-radius:9px;font:inherit;width:100%;margin:7px 0 14px}.order{border:1px solid var(--line);border-radius:14px;padding:18px;margin:14px 0}.order-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}.muted{color:var(--muted);font-size:13px;line-height:1.9}.quote{display:flex;gap:10px;align-items:center;max-width:420px;margin-top:12px}.quote input{margin:0}.quote button{white-space:nowrap}.admin-message{color:#16845f;min-height:20px}.hidden{display:none}
+</style></head>
+<body>
+<header class="top"><a class="brand" href="/"><span class="mark">و</span><span>وصّال<small>WASSAL</small></span></a><a class="nav-cta" href="/">الموقع</a></header>
+<main class="admin">
+<section id="login" class="panel login"><h1>دخول الإدارة</h1><p class="muted">لوحة خاصة بفريق وصّال. لا تشارك بيانات الدخول مع أي شخص.</p>
+<form id="loginForm"><label>اسم المستخدم<input id="username" autocomplete="username" required></label><label>كلمة المرور<input id="password" type="password" autocomplete="current-password" required></label><button class="primary" type="submit">تسجيل الدخول</button></form><p id="loginMessage" class="admin-message"></p></section>
+<section id="dashboard" class="hidden"><div class="panel"><div class="order-head"><div><h1>طلبات وصّال</h1><p class="muted">راجع الطلبات، حدد السعر، ثم أرسل رابط الدفع للعميل من قناة التواصل المعتمدة.</p></div><div><button id="refresh" class="primary">تحديث الطلبات</button> <button id="logout" class="primary">خروج</button></div></div><p id="dashboardMessage" class="admin-message"></p></div><div id="orders"></div></section>
+</main>
+<script>
+const API='https://wassal-api.onrender.com';
+let token=sessionStorage.getItem('wassal_admin_token')||'';
+const login=document.getElementById('login'), dashboard=document.getElementById('dashboard');
+function showDashboard(){login.classList.add('hidden');dashboard.classList.remove('hidden');loadOrders();}
+function authHeaders(){return {'Content-Type':'application/json','Authorization':'Bearer '+token};}
+async function loadOrders(){
+ const msg=document.getElementById('dashboardMessage');msg.textContent='جارٍ تحميل الطلبات...';
+ try{
+  const r=await fetch(API+'/api/admin/orders',{headers:authHeaders()});const data=await r.json();
+  if(!r.ok){msg.textContent='انتهت الجلسة أو تعذر تحميل الطلبات.';return;}
+  const root=document.getElementById('orders');root.replaceChildren();
+  if(!data.orders.length){msg.textContent='لا توجد طلبات حتى الآن.';return;}
+  msg.textContent='عدد الطلبات: '+data.orders.length;
+  for(const o of data.orders){
+   const card=document.createElement('article');card.className='order';
+   const head=document.createElement('div');head.className='order-head';
+   const h=document.createElement('strong');h.textContent=o.customer_name+' — '+o.service_type;
+   const st=document.createElement('span');st.className='muted';st.textContent=o.status+' / '+o.payment_status;head.append(h,st);card.append(head);
+   const details=document.createElement('p');details.className='muted';details.textContent='رقم الطلب: '+o.id+' | الجوال: '+o.customer_phone+' | المدينة: '+o.city+' | '+new Date(o.created_at).toLocaleString('ar-SA')+'\n'+o.details;card.append(details);
+   if(o.payment_status!=='paid'&&o.payment_status!=='refunded'){
+    const row=document.createElement('div');row.className='quote';
+    const amount=document.createElement('input');amount.type='number';amount.min='1';amount.step='0.01';amount.placeholder='السعر بالريال';amount.setAttribute('aria-label','السعر بالريال');
+    const btn=document.createElement('button');btn.className='primary';btn.textContent='إنشاء رابط دفع';
+    btn.addEventListener('click',async()=>{
+      const value=Number(amount.value);if(!Number.isFinite(value)||value<1){alert('أدخل سعرًا صحيحًا بالريال.');return;}
+      btn.disabled=true;btn.textContent='جارٍ الإنشاء...';
+      try{
+       const response=await fetch(API+'/api/admin/orders/'+o.id+'/quote',{method:'POST',headers:authHeaders(),body:JSON.stringify({amount_halalas:Math.round(value*100)})});
+       const result=await response.json();
+       if(!response.ok){alert(result.message||'تعذر إنشاء رابط الدفع.');return;}
+       const link=document.createElement('a');link.href=result.payment_url;link.target='_blank';link.rel='noopener';link.textContent='فتح رابط الدفع للطلب '+o.id;
+       card.append(link);
+      }catch(e){alert('تعذر الاتصال بالخادم.');}
+      finally{btn.disabled=false;btn.textContent='إنشاء رابط دفع';}
+    });
+    row.append(amount,btn);card.append(row);
+   }
+   root.append(card);
+  }
+ }catch(e){msg.textContent='تعذر الاتصال بخدمة الإدارة.';}
+}
+document.getElementById('loginForm').addEventListener('submit',async e=>{
+ e.preventDefault();const m=document.getElementById('loginMessage');m.textContent='جارٍ التحقق...';
+ try{
+  const r=await fetch(API+'/api/admin/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:document.getElementById('username').value,password:document.getElementById('password').value})});
+  const d=await r.json();if(!r.ok){m.textContent='تعذر تسجيل الدخول. تحقق من الإعدادات والبيانات.';return;}
+  token=d.token;sessionStorage.setItem('wassal_admin_token',token);showDashboard();
+ }catch(e){m.textContent='تعذر الاتصال بالخادم.';}
+});
+document.getElementById('refresh').addEventListener('click',loadOrders);
+document.getElementById('logout').addEventListener('click',()=>{sessionStorage.removeItem('wassal_admin_token');token='';dashboard.classList.add('hidden');login.classList.remove('hidden');});
+if(token)showDashboard();
+</script></body></html>
