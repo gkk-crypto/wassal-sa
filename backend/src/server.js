@@ -1,0 +1,155 @@
+const express = require('express');
+const helmet = require('helmet');
+const cors = require('cors');
+const { rateLimit } = require('express-rate-limit');
+const { Pool } = require('pg');
+const { z } = require('zod');
+const crypto = require('node:crypto');
+
+const app = express();
+const port = Number(process.env.PORT || 10000);
+const publicWebUrl = process.env.PUBLIC_WEB_URL || 'https://wassal-sa.onrender.com';
+const allowedOrigins = (process.env.CORS_ORIGINS || publicWebUrl).split(',').map(v => v.trim()).filter(Boolean);
+const pool = process.env.DATABASE_URL ? new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 5000
+}) : null;
+
+app.disable('x-powered-by');
+app.use(helmet());
+app.use(cors({ origin(origin, callback) {
+  if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+  return callback(new Error('Origin not allowed'));
+}}));
+app.use(express.json({ limit: '20kb' }));
+app.use('/api/', rateLimit({ windowMs: 15 * 60 * 1000, limit: 100, standardHeaders: 'draft-8', legacyHeaders: false }));
+
+const serviceMap = {
+  'طلب من متجر': 'store_order',
+  'توصيل غرض': 'parcel_delivery',
+  'طلب خاص': 'special_request',
+  'حلول للمتاجر': 'merchant_solution'
+};
+const orderSchema = z.object({
+  service: z.enum(['طلب من متجر', 'توصيل غرض', 'طلب خاص', 'حلول للمتاجر']),
+  name: z.string().trim().min(2).max(80),
+  phone: z.string().trim().regex(/^(?:\\+?966|0)?5[0-9٠-٩]{8}$/),
+  city: z.enum(['مكة المكرمة', 'جدة']),
+  details: z.string().trim().min(4).max(1000)
+});
+
+function requireDatabase(req, res, next) {
+  if (!pool) return res.status(503).json({ error: 'database_not_configured', message: 'الخدمة قيد التجهيز ولم يتم تفعيل استقبال الطلبات بعد.' });
+  next();
+}
+function requireAdmin(req, res, next) {
+  const expected = process.env.ADMIN_API_TOKEN;
+  const supplied = req.get('authorization') || '';
+  if (!expected || !supplied.startsWith('Bearer ') ||
+      !crypto.timingSafeEqual(Buffer.from(supplied.slice(7)), Buffer.from(expected))) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  next();
+}
+function moyasarAuth() {
+  const key = process.env.MOYASAR_SECRET_KEY;
+  if (!key) throw new Error('Moyasar secret key is not configured');
+  return 'Basic ' + Buffer.from(key + ':').toString('base64');
+}
+
+app.get('/healthz', async (req, res) => {
+  let database = 'not_configured';
+  if (pool) {
+    try { await pool.query('SELECT 1'); database = 'connected'; }
+    catch { database = 'unavailable'; }
+  }
+  res.status(200).json({ service: 'wassal-api', status: database === 'connected' ? 'ready' : 'setup_required', database, timestamp: new Date().toISOString() });
+});
+
+app.post('/api/orders', requireDatabase, async (req, res, next) => {
+  try {
+    const parsed = orderSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid_order', details: parsed.error.issues.map(i => ({ field: i.path.join('.'), message: i.message })) });
+    if (parsed.data.city === 'جدة') return res.status(409).json({ error: 'city_not_open', message: 'الخدمة في جدة ستتاح بعد إطلاق مكة المكرمة.' });
+    const d = parsed.data;
+    const result = await pool.query(
+      'INSERT INTO orders (service_type, customer_name, customer_phone, city, details) VALUES ($1,$2,$3,$4,$5) RETURNING id, status, created_at',
+      [serviceMap[d.service], d.name, d.phone, d.city, d.details]
+    );
+    res.status(201).json({ order: result.rows[0], message: 'تم استلام طلبك المبدئي وسيتم مراجعته لتحديد السعر.' });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/admin/orders/:id/quote', requireDatabase, requireAdmin, async (req, res, next) => {
+  try {
+    const idSchema = z.string().uuid();
+    const amountSchema = z.object({ amount_halalas: z.number().int().min(100).max(10000000) });
+    if (!idSchema.safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_order_id' });
+    const parsed = amountSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid_quote' });
+    const result = await pool.query(
+      "UPDATE orders SET quoted_amount_halalas=$1, status='awaiting_payment', updated_at=NOW() WHERE id=$2 AND payment_status='unpaid' RETURNING id, quoted_amount_halalas, currency",
+      [parsed.data.amount_halalas, req.params.id]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: 'order_not_found_or_already_paid' });
+    const order = result.rows[0];
+    const checkoutResponse = await fetch('https://api.moyasar.com/v1/checkouts', {
+      method: 'POST',
+      headers: { Authorization: moyasarAuth(), 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        amount: order.quoted_amount_halalas,
+        currency: 'SAR',
+        description: 'WASSAL order ' + order.id,
+        success_url: publicWebUrl + '/payment-result.html?order_id=' + order.id,
+        back_url: publicWebUrl + '/',
+        metadata: { order_id: order.id, platform: 'wassal' }
+      })
+    });
+    const checkout = await checkoutResponse.json();
+    if (!checkoutResponse.ok || !checkout.url || !checkout.id) {
+      return res.status(502).json({ error: 'payment_provider_error', message: 'تعذر إنشاء رابط الدفع. لم يتم تحصيل أي مبلغ.' });
+    }
+    await pool.query(
+      "INSERT INTO payments (order_id, checkout_id, amount_halalas, status) VALUES ($1,$2,$3,'pending')",
+      [order.id, checkout.id, order.quoted_amount_halalas]
+    );
+    res.json({ order_id: order.id, amount_halalas: order.quoted_amount_halalas, currency: 'SAR', payment_url: checkout.url, checkout_id: checkout.id });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/payments/confirm', requireDatabase, async (req, res, next) => {
+  try {
+    const checkoutId = z.string().uuid().safeParse(req.query.checkout_id);
+    if (!checkoutId.success) return res.status(400).json({ error: 'invalid_checkout_id' });
+    const local = await pool.query('SELECT p.id, p.order_id, p.amount_halalas, p.status, o.payment_status FROM payments p JOIN orders o ON o.id=p.order_id WHERE p.checkout_id=$1', [checkoutId.data]);
+    if (!local.rowCount) return res.status(404).json({ error: 'checkout_not_found' });
+    if (local.rows[0].status === 'paid') return res.json({ status: 'paid', order_id: local.rows[0].order_id });
+    const response = await fetch('https://api.moyasar.com/v1/checkouts/' + encodeURIComponent(checkoutId.data), {
+      headers: { Authorization: moyasarAuth(), Accept: 'application/json' }
+    });
+    const checkout = await response.json();
+    if (!response.ok) return res.status(502).json({ error: 'payment_verification_failed' });
+    const row = local.rows[0];
+    if (checkout.status !== 'completed' || checkout.amount !== row.amount_halalas || checkout.currency !== 'SAR' || checkout.metadata?.order_id !== row.order_id || !checkout.payment_id) {
+      return res.status(409).json({ status: 'not_paid', message: 'لم يتم تأكيد الدفع بعد.' });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("UPDATE payments SET status='paid', gateway_payment_id=$1, updated_at=NOW() WHERE checkout_id=$2", [checkout.payment_id, checkoutId.data]);
+      await client.query("UPDATE orders SET payment_status='paid', status='paid_awaiting_assignment', updated_at=NOW() WHERE id=$1", [row.order_id]);
+      await client.query('COMMIT');
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+    res.json({ status: 'paid', order_id: row.order_id, payment_id: checkout.payment_id });
+  } catch (error) { next(error); }
+});
+
+app.use((error, req, res, next) => {
+  console.error('API error:', error.message);
+  res.status(500).json({ error: 'internal_error', message: 'حدث خطأ غير متوقع.' });
+});
+app.listen(port, '0.0.0.0', () => console.log('WASSAL API listening on ' + port));
