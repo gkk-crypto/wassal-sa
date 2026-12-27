@@ -1,0 +1,21 @@
+{
+  "name": "wassal-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WASSAL orders and payment API",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "migrate": "node src/migrate.js",
+    "check": "node --check src/server.js && node --check src/migrate.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.2.1",
+    "helmet": "^8.1.0",
+    "pg": "^8.16.3",
+    "zod": "^4.1.12"
+  }
+}
