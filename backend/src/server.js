@@ -45,15 +45,33 @@ function requireDatabase(req, res, next) {
   if (!pool) return res.status(503).json({ error: 'database_not_configured', message: 'الخدمة قيد التجهيز ولم يتم تفعيل استقبال الطلبات بعد.' });
   next();
 }
+function signAdminToken(username) {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({ sub: username, role: 'admin', exp: Math.floor(Date.now()/1000) + 8*60*60 })).toString('base64url');
+  const body = header + '.' + payload;
+  const signature = crypto.createHmac('sha256', process.env.JWT_SECRET).update(body).digest('base64url');
+  return body + '.' + signature;
+}
 function requireAdmin(req, res, next) {
-  const expected = process.env.ADMIN_API_TOKEN;
   const supplied = req.get('authorization') || '';
-  const actualToken = supplied.startsWith('Bearer ') ? supplied.slice(7) : '';
-  const expectedDigest = crypto.createHash('sha256').update(expected || 'missing').digest();
-  const actualDigest = crypto.createHash('sha256').update(actualToken).digest();
-  if (!expected || !supplied.startsWith('Bearer ') || !crypto.timingSafeEqual(actualDigest, expectedDigest)) {
-    return res.status(401).json({ error: 'unauthorized' });
+  const token = supplied.startsWith('Bearer ') ? supplied.slice(7) : '';
+  let valid = false;
+  if (process.env.ADMIN_API_TOKEN) {
+    const a = crypto.createHash('sha256').update(token).digest();
+    const b = crypto.createHash('sha256').update(process.env.ADMIN_API_TOKEN).digest();
+    valid = crypto.timingSafeEqual(a, b);
   }
+  if (!valid && process.env.JWT_SECRET && token.split('.').length === 3) {
+    try {
+      const [header, payload, signature] = token.split('.');
+      const body = header + '.' + payload;
+      const expected = crypto.createHmac('sha256', process.env.JWT_SECRET).update(body).digest();
+      const actual = Buffer.from(signature, 'base64url');
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      valid = actual.length === expected.length && crypto.timingSafeEqual(actual, expected) && data.role === 'admin' && data.sub === process.env.ADMIN_USERNAME && data.exp > Math.floor(Date.now()/1000);
+    } catch { valid = false; }
+  }
+  if (!valid) return res.status(401).json({ error: 'unauthorized' });
   next();
 }
 function moyasarAuth() {
@@ -69,6 +87,33 @@ app.get('/healthz', async (req, res) => {
     catch { database = 'unavailable'; }
   }
   res.status(200).json({ service: 'wassal-api', status: database === 'connected' ? 'ready' : 'setup_required', database, timestamp: new Date().toISOString() });
+});
+
+
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 8, standardHeaders: 'draft-8', legacyHeaders: false });
+app.post('/api/admin/login', loginLimiter, (req, res) => {
+  const schema = z.object({ username: z.string().min(1).max(80), password: z.string().min(1).max(200) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success || !process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD || !process.env.JWT_SECRET) {
+    return res.status(503).json({ error: 'admin_auth_not_configured' });
+  }
+  const userHash = crypto.createHash('sha256').update(parsed.data.username).digest();
+  const expectedUserHash = crypto.createHash('sha256').update(process.env.ADMIN_USERNAME).digest();
+  const passHash = crypto.createHash('sha256').update(parsed.data.password).digest();
+  const expectedPassHash = crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest();
+  if (!crypto.timingSafeEqual(userHash, expectedUserHash) || !crypto.timingSafeEqual(passHash, expectedPassHash)) {
+    return res.status(401).json({ error: 'invalid_credentials' });
+  }
+  res.json({ token: signAdminToken(parsed.data.username), expires_in: 28800 });
+});
+
+app.get('/api/admin/orders', requireDatabase, requireAdmin, async (req, res, next) => {
+  try {
+    const rows = await pool.query(
+      'SELECT id, service_type, customer_name, customer_phone, city, details, status, quoted_amount_halalas, payment_status, created_at FROM orders ORDER BY created_at DESC LIMIT 100'
+    );
+    res.json({ orders: rows.rows });
+  } catch (error) { next(error); }
 });
 
 app.post('/api/orders', requireDatabase, async (req, res, next) => {
