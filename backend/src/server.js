@@ -48,8 +48,10 @@ function requireDatabase(req, res, next) {
 function requireAdmin(req, res, next) {
   const expected = process.env.ADMIN_API_TOKEN;
   const supplied = req.get('authorization') || '';
-  if (!expected || !supplied.startsWith('Bearer ') ||
-      !crypto.timingSafeEqual(Buffer.from(supplied.slice(7)), Buffer.from(expected))) {
+  const actualToken = supplied.startsWith('Bearer ') ? supplied.slice(7) : '';
+  const expectedDigest = crypto.createHash('sha256').update(expected || 'missing').digest();
+  const actualDigest = crypto.createHash('sha256').update(actualToken).digest();
+  if (!expected || !supplied.startsWith('Bearer ') || !crypto.timingSafeEqual(actualDigest, expectedDigest)) {
     return res.status(401).json({ error: 'unauthorized' });
   }
   next();
@@ -90,6 +92,7 @@ app.post('/api/admin/orders/:id/quote', requireDatabase, requireAdmin, async (re
     if (!idSchema.safeParse(req.params.id).success) return res.status(400).json({ error: 'invalid_order_id' });
     const parsed = amountSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid_quote' });
+    const authorization = moyasarAuth();
     const result = await pool.query(
       "UPDATE orders SET quoted_amount_halalas=$1, status='awaiting_payment', updated_at=NOW() WHERE id=$2 AND payment_status='unpaid' RETURNING id, quoted_amount_halalas, currency",
       [parsed.data.amount_halalas, req.params.id]
@@ -98,7 +101,7 @@ app.post('/api/admin/orders/:id/quote', requireDatabase, requireAdmin, async (re
     const order = result.rows[0];
     const checkoutResponse = await fetch('https://api.moyasar.com/v1/checkouts', {
       method: 'POST',
-      headers: { Authorization: moyasarAuth(), 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { Authorization: authorization, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
         amount: order.quoted_amount_halalas,
         currency: 'SAR',
