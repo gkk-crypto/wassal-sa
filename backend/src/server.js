@@ -36,7 +36,7 @@ const serviceMap = {
 const orderSchema = z.object({
   service: z.enum(['طلب من متجر', 'توصيل غرض', 'طلب خاص', 'حلول للمتاجر']),
   name: z.string().trim().min(2).max(80),
-  phone: z.string().trim().regex(/^(?:\\+?966|0)?5[0-9٠-٩]{8}$/),
+  phone: z.string().trim().regex(/^(?:\+?966|0)?5[0-9٠-٩]{8}$/),
   city: z.enum(['مكة المكرمة', 'جدة']),
   details: z.string().trim().min(4).max(1000)
 });
